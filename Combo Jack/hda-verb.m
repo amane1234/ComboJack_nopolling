@@ -31,6 +31,7 @@
 #include <semaphore.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
+#include <CoreAudio/CoreAudio.h>
 #include <inttypes.h>
 
 #include "PCI.h"
@@ -49,7 +50,8 @@ io_connect_t DataConnection;
 uint32_t connectiontype = 0;
 uint8_t previousState = 0;
 bool run = true;
-bool awake = false;
+bool woke = false;
+dispatch_semaphore_t jackEvent; // signalled whenever the jack state may have changed
 bool isSleeping = false;
 bool restorePreviousState = false;
 io_connect_t  root_port;
@@ -358,40 +360,41 @@ static uint32_t headset(void)
 }
 
 //
-// Jack unplug monitor
+// Jack events: AppleHDA switches the output source on plug/unplug, so wait for CoreAudio instead of polling
 //
 
-void JackBehavior(void)
+static OSStatus jackChanged(AudioObjectID object, UInt32 count, const AudioObjectPropertyAddress *addresses, void *data);
+
+// Safe to call again: the old listener is removed first
+static void listen(AudioObjectID object, AudioObjectPropertySelector selector, AudioObjectPropertyScope scope)
 {
-    int counter = 4;
-    
-    while (run) // Poll headphone jack state
+    AudioObjectPropertyAddress address = { selector, scope, kAudioObjectPropertyElementMaster };
+    AudioObjectRemovePropertyListener(object, &address, jackChanged, NULL);
+    if (AudioObjectHasProperty(object, &address) &&
+        AudioObjectAddPropertyListener(object, &address, jackChanged, NULL) != noErr)
+        fprintf(stderr, "Could not watch audio object %u.\n", object);
+}
+
+static void watchDevices(void)
+{
+    AudioObjectPropertyAddress address = { kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMaster };
+    AudioObjectID devices[64];
+    UInt32 size = sizeof(devices);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, devices) != noErr)
+        return;
+    for (UInt32 i = 0; i < size / sizeof(*devices); i++)
     {
-        usleep(250000); // Polling frequency (seconds): use usleep for microseconds if finer-grained control is needed
-        
-        if (awake)
-        {
-            awake = false;
-            break;
-        }
-        
-        if ((GetJackStatus() & 0x80000000) != 0x80000000)
-        {
-            if (--counter < 0)
-                break;
-        }
-        else
-            counter = 4;
+        listen(devices[i], kAudioDevicePropertyDataSource, kAudioDevicePropertyScopeOutput);
+        listen(devices[i], kAudioDevicePropertyJackIsConnected, kAudioDevicePropertyScopeOutput);
     }
-    
-    if (run) // If process is killed, maintain current state
-    {
-        if (!isSleeping) {
-            fprintf(stderr, "JackBehavior Unplugged.\n");
-            unplugged(); // Clean up, jack's been unplugged or process was killed
-        }
-        
-    }
+}
+
+static OSStatus jackChanged(AudioObjectID object, UInt32 count, const AudioObjectPropertyAddress *addresses, void *data)
+{
+    if (object == kAudioObjectSystemObject) // device list changed, e.g. built-in audio appeared after boot
+        watchDevices();
+    dispatch_semaphore_signal(jackEvent);
+    return noErr;
 }
 
 //
@@ -419,7 +422,6 @@ uint32_t CFPopUpMenu(void)
             }
         }
             
-        if (awake) awake = false;
         //get current locale settings
         //NSString *locale = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleLocale"];
         //load localized strings
@@ -515,6 +517,7 @@ void sigHandler(int signo)
         case SIGKILL: // Kill
         case SIGTSTP: // Close terminal from x button
             run = false;
+            dispatch_semaphore_signal(jackEvent); // wake the main loop so it can exit
             break; // SIGTERM, SIGINT mean we must quit, so do it gracefully
         default:
             break;
@@ -568,7 +571,6 @@ void SleepWakeCallBack( void * refCon, io_service_t service, natural_t messageTy
             break;
         case kIOMessageSystemHasPoweredOn:
             //usleep(35000);
-            restorePreviousState = true;
             if (isSleeping)
             {
                 while(run)
@@ -584,8 +586,9 @@ void SleepWakeCallBack( void * refCon, io_service_t service, natural_t messageTy
                     usleep(10000);
                 }
                 
-                awake = true;
+                woke = true;
                 isSleeping = false;
+                dispatch_semaphore_signal(jackEvent);
             }
             
             break;
@@ -639,6 +642,8 @@ int main(void)
         fprintf(stderr, "Another instance is already running!\n");
         return 1;
     }
+    jackEvent = dispatch_semaphore_create(0); // before the handlers that signal it
+
     // Set up error handler
     signal(SIGHUP, sigHandler);
     signal(SIGTERM, sigHandler);
@@ -690,39 +695,47 @@ int main(void)
         @"Cancel", @"btnCancel",
         nil];
     
-    int counter = 4;
-    
-    while(run) // Poll headphone jack state
+    listen(kAudioObjectSystemObject, kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal);
+    watchDevices();
+
+    bool plugged = false;
+    dispatch_semaphore_signal(jackEvent); // check the state at launch
+
+    while(run)
     {
-        if (!isSleeping){
-            jackstat = GetJackStatus();
-            if (jackstat == -1) // 0xFFFFFFFF means jack not ready yet
-            {
-                fprintf(stderr, "Jack not ready. Checking again in 1 second...\n");
-                counter = 4;
-            }
-            else if ((jackstat & 0x80000000) == 0x80000000)
-            {
-                if (--counter < 0)
-                {
-                    fprintf(stderr, "Jack sense detected! Displaying menu...\n");
-                    counter = 4;
-                    if (CFPopUpMenu() == 0)
-                    {
-                        JackBehavior();
-                    }
-                    else
-                    {
-                        break;
-                    }
-                }
-            }
-            else
-                counter = 4;
+        dispatch_semaphore_wait(jackEvent, DISPATCH_TIME_FOREVER);
+        usleep(500000); // let the pin sense settle
+        while (!dispatch_semaphore_wait(jackEvent, DISPATCH_TIME_NOW)) {} // one plug raises several events
+        if (!run || isSleeping)
+            continue;
+
+        jackstat = GetJackStatus();
+        if (jackstat == -1) // 0xFFFFFFFF means jack not ready yet
+        {
+            fprintf(stderr, "Jack not ready. Checking again in 1 second...\n");
+            sleep(1);
+            dispatch_semaphore_signal(jackEvent);
+            continue;
         }
-        
-        //if (awake) awake = false;
-        usleep(250000); // Sleep delay (seconds): use usleep for microseconds if fine-grained control is needed
+        bool now = (jackstat & 0x80000000) != 0;
+
+        if (woke) // the codec was reset: restore the earlier choice, or ask if there was none
+        {
+            woke = false;
+            restorePreviousState = now && previousState != 0;
+            if (now)
+                plugged = false;
+        }
+
+        if (now && !plugged)
+        {
+            fprintf(stderr, "Jack sense detected! Displaying menu...\n");
+            if (CFPopUpMenu() != 0)
+                break;
+        }
+        else if (!now && plugged)
+            unplugged();
+        plugged = now;
     }
 
     sem_unlink("ComboJack_Watcher");
