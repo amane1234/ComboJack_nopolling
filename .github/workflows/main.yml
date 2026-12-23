@@ -7,6 +7,9 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: write # attach the zip to a published release
+
 env:
   PROJECT_TYPE: KEXT
 
