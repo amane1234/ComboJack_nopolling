@@ -7,14 +7,10 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		3D086A6C21BD498700FFD44C /* PCI.m in Sources */ = {isa = PBXBuildFile; fileRef = 3D086A6A21BD498700FFD44C /* PCI.m */; };
 		CB3D2DA81F0DFEDE00CF6EBA /* hda-verb.m in Sources */ = {isa = PBXBuildFile; fileRef = CB3D2DA71F0DFEDE00CF6EBA /* hda-verb.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		3D086A6A21BD498700FFD44C /* PCI.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = PCI.m; sourceTree = "<group>"; };
-		3D086A6B21BD498700FFD44C /* PCI.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PCI.h; sourceTree = "<group>"; };
-		3D2BE1A921BD50C300FA7A55 /* Tables.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = Tables.h; sourceTree = "<group>"; };
 		77B667222C08817C00A9170D /* com.ComboJack.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = com.ComboJack.plist; sourceTree = "<group>"; };
 		77B667232C08818A00A9170D /* uninstall.command */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = uninstall.command; sourceTree = "<group>"; };
 		77B667242C08818A00A9170D /* Headphone.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = Headphone.icns; sourceTree = "<group>"; };
@@ -66,9 +62,6 @@
 		CB3D58451F0A7DE000F741BA /* ComboJack */ = {
 			isa = PBXGroup;
 			children = (
-				3D2BE1A921BD50C300FA7A55 /* Tables.h */,
-				3D086A6B21BD498700FFD44C /* PCI.h */,
-				3D086A6A21BD498700FFD44C /* PCI.m */,
 				CB3D2DA71F0DFEDE00CF6EBA /* hda-verb.m */,
 				77E5F6D22C04873A001B0FCB /* hda-verb.h */,
 			);
@@ -155,7 +148,6 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				3D086A6C21BD498700FFD44C /* PCI.m in Sources */,
 				CB3D2DA81F0DFEDE00CF6EBA /* hda-verb.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -214,6 +206,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
+				ARCHS = x86_64;
 				MACOSX_DEPLOYMENT_TARGET = 10.15;
 				MTL_ENABLE_DEBUG_INFO = YES;
 				ONLY_ACTIVE_ARCH = NO;
@@ -267,6 +260,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
+				ARCHS = x86_64;
 				MACOSX_DEPLOYMENT_TARGET = 10.15;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				ONLY_ACTIVE_ARCH = YES;

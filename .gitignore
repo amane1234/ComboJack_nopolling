@@ -28,4 +28,5 @@ DerivedData/
 ## Gcc Patch
 /*.gcno
 Installer/ComboJack
+Installer/*.zip
 .idea

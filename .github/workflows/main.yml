@@ -10,18 +10,13 @@ on:
 permissions:
   contents: write # attach the zip to a published release
 
-env:
-  PROJECT_TYPE: KEXT
-
 jobs:
   build:
     name: Build
     runs-on: macos-latest
-    env:
-      JOB_TYPE: BUILD
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - run: Tests/run.sh
       - run: xcodebuild -configuration Debug
       - run: xcodebuild -configuration Release
 
@@ -32,10 +27,6 @@ jobs:
           path: Installer/*.zip
       - name: Upload to Release
         if: github.event_name == 'release'
-        uses: svenstaro/upload-release-action@e74ff71f7d8a4c4745b560a485cc5fdb9b5b999d
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: Installer/*.zip
-          tag: ${{ github.ref }}
-          file_glob: true     
-    
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.ref_name }}" Installer/*.zip --clobber

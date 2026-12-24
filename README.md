@@ -7,8 +7,8 @@ This fork watches the jack through CoreAudio events instead of polling the codec
 Hackintosh combojack support for alc236 layout 68/alc256 layout 56/alc289 layout 68/alc295 layout 33.
 
 -  Use bootargs `alcverbs=1` or DeviceProperties to audio pci-root `alc-verbs | DATA | 01000000`
--  To install, unzip the release, run install.command and reboot
--  To uninstall, run uninstall.command from the same zip and reboot
+-  To install, unzip the release and run install.command
+-  To uninstall, run uninstall.command from the same zip
 -  When you attach a headphone there will be a popup asking about headphone type.
 -  Refactor
 -  Fix on sleep wake
@@ -23,6 +23,16 @@ Install Xcode, clone the GitHub repo and enter the top-level directory.  Then:
 ```sh
 xcodebuild -configuration Release
 ```
+
+## Logs
+
+```sh
+log show --last 1h --predicate 'process == "ComboJack"'
+```
+
+## Testing
+
+`Tests/run.sh` checks the verbs sent for each codec and the plug, unplug and wake behaviour against a fake codec.
 
 Credits
 -----

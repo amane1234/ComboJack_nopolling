@@ -15,59 +15,38 @@
 //
 // values come from https://github.com/torvalds/linux/blob/master/sound/pci/hda/patch_realtek.c
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <ctype.h>
-#include <unistd.h>
-#include <stdint.h>
-#include <pthread.h>
+#import <Foundation/Foundation.h>
+#include <CoreAudio/CoreAudio.h>
 #include <IOKit/IOKitLib.h>
-#include <CoreFoundation/CoreFoundation.h>
-#include <mach/mach_port.h>
-#include <mach/mach_interface.h>
-#include <mach/mach_init.h>
-#include <sys/stat.h>
-#include <semaphore.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
-#include <CoreAudio/CoreAudio.h>
-#include <inttypes.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
 
-#include "PCI.h"
-
-// For driver
 #include "hda-verb.h"
 
-#define GET_CFSTR_FROM_DICT(_dict, _key) (__bridge CFStringRef)[_dict objectForKey:_key]
+// Everything below runs on the main run loop: no threads, no locks.
+typedef enum { kNone, kHeadphones, kHeadset } Choice;
 
-//
-// Global Variables
-//
-CFURLRef iconUrl = NULL;
-io_service_t AppleAlcUserClientIOService;
-io_connect_t DataConnection;
-uint32_t connectiontype = 0;
-uint8_t previousState = 0;
-bool run = true;
-bool woke = false;
-dispatch_semaphore_t jackEvent; // signalled whenever the jack state may have changed
-bool isSleeping = false;
-bool restorePreviousState = false;
-io_connect_t  root_port;
-io_object_t   notifierObject;
-struct stat consoleinfo;
-
-long codecID = 0;
-
-//dialog text
-NSDictionary *dlgText;
+static io_service_t AppleAlcUserClientIOService;
+static io_connect_t DataConnection;
+static io_connect_t rootPort;
+static const uint32_t connectiontype = 0;
+static long codecID = 0;
+static bool plugged = false;
+static bool woke = false;
+static bool sleeping = false;
+static Choice previous = kNone; // the last answer, restored after sleep
+static CFUserNotificationRef dialog = NULL;
+static CFRunLoopSourceRef dialogSource = NULL;
+static CFRunLoopTimerRef checkTimer = NULL;
 
 //
 // Open connection to IOService
 //
 
-uint32_t OpenServiceConnection(void)
+static uint32_t OpenServiceConnection(void)
 {
     //
     // Having a kernel-side server (AppleAlc) and a user-side client (alc-verb) is really the only way to ensure that hda-
@@ -109,28 +88,6 @@ uint32_t OpenServiceConnection(void)
     return kernel_return_status; // 0 if successful
 }
 
-int indexOf(int *array, int array_size, int number) {
-    for (int i = 0; i < array_size; ++i) {
-        if (array[i] == number) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-int indexOf_L(long *array, int array_size, long number) {
-    for (int i = 0; i < array_size; ++i) {
-        if (array[i] == number) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-//
-// Send verb command
-//
-
 static uint32_t AlcVerbCommand(uint16_t nid, uint16_t verb,uint16_t param)
 {
     //
@@ -169,194 +126,195 @@ static uint32_t AlcVerbCommand(uint16_t nid, uint16_t verb,uint16_t param)
 }
 
 
-static uint32_t GetJackStatus(void)
-{
+//
+// Codec settings
+//
 
+static void coef(uint16_t index, uint16_t value)
+{
+    AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX, index);
+    AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF, value);
+}
+
+static void pin(uint16_t nid, uint16_t value)
+{
+    AlcVerbCommand(nid, AC_VERB_SET_PIN_WIDGET_CONTROL, value);
+}
+
+static bool supported(long codec)
+{
+    return codec == 0x10ec0236 || codec == 0x10ec0255 || codec == 0x10ec0256 ||
+           codec == 0x10ec0289 || codec == 0x10ec0295;
+}
+
+// Codec fixup, invoked at boot and wake
+static void alcInit(void)
+{
+    NSLog(@"Init codec.");
+    pin(0x19, 0x24);
+    AlcVerbCommand(0x21, AC_VERB_SET_UNSOLICITED_ENABLE, 0x83);
+}
+
+static void unplugged(void)
+{
+    NSLog(@"Jack status: unplugged.");
+    previous = kNone;
+    pin(0x12, 0x20);
+    pin(0x14, 0x40);
+    pin(0x19, 0x02);
+    pin(0x21, 0x00);
+    coef(0x45, codecID == 0x10ec0289 || codecID == 0x10ec0295 ? 0xD289 : 0xD089);
+}
+
+static void headphones(void)
+{
+    NSLog(@"Jack status: headphones.");
+    previous = kHeadphones;
+    if (codecID == 0x10ec0255) {
+        // Fix for Dell ALC3234/ALC255: headphone-only (no mic)
+        // Coeff 0x06 = 0x6100 (bit2=0, disable mic sensing)
+        // Coeff 0x45 = 0xD489, Coeff 0x46 = 0x0074 (from real dump)
+        coef(0x06, 0x6100);
+        coef(0x45, 0xD489);
+        coef(0x46, 0x0074);
+    } else {
+        coef(0x45, codecID == 0x10ec0289 || codecID == 0x10ec0295 ? 0xC689 : 0xC489);
+    }
+    pin(0x19, 0x24);
+}
+
+static void headset(void)
+{
+    NSLog(@"Jack status: headset.");
+    previous = kHeadset;
+    pin(0x19, 0x24); // headset mic pin: IN + VREF_80 to power the mic
+    if (codecID == 0x10ec0255) {
+        // Fix for Dell ALC3234/ALC255 (subsystem 0x1028085c), from real Linux codec dumps:
+        // Coeff 0x06 bit2=1 enables CTIA headset mic sensing, 0x45 is headset mode,
+        // and without Coeff 0x46 the mic input path stays disabled
+        coef(0x06, 0x6104);
+        coef(0x45, 0xD489);
+        coef(0x46, 0x0074);
+    } else {
+        coef(0x45, 0xD689);
+    }
+}
+
+//
+// Pop-up menu
+//
+
+// -1 means the codec is not ready
+static uint32_t pinSense(void)
+{
     return AlcVerbCommand(0x21, AC_VERB_GET_PIN_SENSE, 0x00);
 }
 
-//
-// Close connection to IOService
-//
-
-void CloseServiceConnection(void)
+static void closeDialog(void)
 {
-    // Done with the VerbStub IOService object, so we don't need to hold on to it anymore
-    IOObjectRelease(AppleAlcUserClientIOService);
-    IODeregisterForSystemPower(&notifierObject);
+    if (!dialog)
+        return;
+    CFRunLoopSourceInvalidate(dialogSource);
+    CFRelease(dialogSource);
+    CFUserNotificationCancel(dialog);
+    CFRelease(dialog);
+    dialog = NULL;
+}
+
+static void answered(CFUserNotificationRef notification, CFOptionFlags response)
+{
+    closeDialog();
+    uint32_t sense = pinSense();
+    if (sense != (uint32_t)-1 && !(sense & 0x80000000)) // pulled out while the dialog was up
+        return;
+    switch (response & 3) // the higher bits are flags
+    {
+        case kCFUserNotificationDefaultResponse:
+            headphones();
+            break;
+        case kCFUserNotificationOtherResponse:
+            headset();
+            break;
+        default:
+            NSLog(@"Cancelled."); // keep the current settings
+            break;
+    }
+}
+
+static void showDialog(void)
+{
+    closeDialog();
+    NSMutableDictionary *text = [@{
+        (id)kCFUserNotificationAlertHeaderKey: @"Combo Jack Notification",
+        (id)kCFUserNotificationAlertMessageKey: @"What did you just plug in? (Press ESC to cancel)",
+        (id)kCFUserNotificationDefaultButtonTitleKey: @"Headphones",
+        (id)kCFUserNotificationAlternateButtonTitleKey: @"Cancel",
+        (id)kCFUserNotificationOtherButtonTitleKey: @"Headset",
+    } mutableCopy];
+    NSURL *icon = [NSURL fileURLWithPath:@"/usr/local/share/ComboJack/Headphone.icns"];
+    if ([icon checkResourceIsReachableAndReturnError:NULL])
+        text[(id)kCFUserNotificationIconURLKey] = icon;
+
+    SInt32 error = 0;
+    dialog = CFUserNotificationCreate(NULL, 0, kCFUserNotificationNoteAlertLevel, &error, (__bridge CFDictionaryRef)text);
+    if (!dialog) {
+        NSLog(@"Could not show the dialog: %d", error);
+        return;
+    }
+    dialogSource = CFUserNotificationCreateRunLoopSource(NULL, dialog, answered, 0);
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), dialogSource, kCFRunLoopCommonModes);
 }
 
 //
-// Unplugged Settings
+// Jack state
 //
 
-static uint32_t unplugged(void)
+// (Re)arms the one-shot check, so a burst of events leads to a single one
+static void scheduleCheck(CFTimeInterval delay)
 {
-    if (!restorePreviousState) {
-        fprintf(stderr, "Jack Status: unplugged.\n");
-        previousState = 0;
-    
-        switch (codecID)
-        {
-            case 0x10ec0236:
-                AlcVerbCommand(0x12, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x20);
-                AlcVerbCommand(0x14, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x40);
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x02);
-                AlcVerbCommand(0x21, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x00);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xD089);
-                break;
-            case 0x10ec0255:
-                AlcVerbCommand(0x12, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x20);
-                AlcVerbCommand(0x14, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x40);
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x02);
-                AlcVerbCommand(0x21, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x00);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xD089);
-                break;
-            case 0x10ec0256:
-                AlcVerbCommand(0x12, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x20);
-                AlcVerbCommand(0x14, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x40);
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x02);
-                AlcVerbCommand(0x21, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x00);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xD089);
-                break;
-            case 0x10ec0289:
-                AlcVerbCommand(0x12, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x20);
-                AlcVerbCommand(0x14, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x40);
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x02);
-                AlcVerbCommand(0x21, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x00);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xD289);
-                break;
-            case 0x10ec0295:
-                AlcVerbCommand(0x12, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x20);
-                AlcVerbCommand(0x14, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x40);
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x02);
-                AlcVerbCommand(0x21, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x00);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xD289);
-                break;
-            default:
-                break;
-        }
-    }
-        
-    return 0; // Success
+    CFRunLoopTimerSetNextFireDate(checkTimer, CFAbsoluteTimeGetCurrent() + delay);
 }
 
-//
-// Headphones Settings
-//
-
-static uint32_t headphones(void)
+static bool userLoggedIn(void)
 {
-    if (!restorePreviousState) {
-        fprintf(stderr, "Jack Status: headphones plugged in.\n");
-        previousState = 1;
-    
-        switch (codecID)
-        {
-            case 0x10ec0236:
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xC489);
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-                break;
-            case 0x10ec0255:
-                // Fix for Dell ALC3234/ALC255: headphone-only (no mic)
-                // Coeff 0x06 = 0x6100 (bit2=0, disable mic sensing)
-                // Coeff 0x45 = 0xD489, Coeff 0x46 = 0x0074 (from real dump)
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x06);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0x6100);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xD489);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x46);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0x0074);
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-                break;
-            case 0x10ec0256:
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xC489);
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-                break;
-            case 0x10ec0289:
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xC689);
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-                break;
-            case 0x10ec0295:
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xC689);
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-                break;
-            default:
-                break;
-        }
-    }
-        
-    return 0; // Success
+    struct stat console;
+    return stat("/dev/console", &console) == 0 && console.st_uid != 0;
 }
 
-//
-// Headset Auto-Detection
-//
-
-static uint32_t headset(void)
+static void checkJack(void)
 {
-    if (!restorePreviousState) {
-        fprintf(stderr, "Jack Status: headset plugged in.\n");
-        previousState = 2;
-    
-        switch (codecID)
-        {
-            case 0x10ec0236:
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xD689);
-                usleep(350000);
-                break;
-            case 0x10ec0255:
-                // Fix for Dell ALC3234/ALC255 (subsystem 0x1028085c)
-                // Derived from real Linux codec dumps with headset inserted:
-                // 1. Set node 0x19 (headset mic pin) to IN + VREF_80 to power the mic
-                // 2. Set Coeff 0x06 bit2=1 (0x6104) to enable CTIA headset mic sensing
-                // 3. Set Coeff 0x45 = 0xD489 (headset mode, matches real hw dump)
-                // 4. Set Coeff 0x46 = 0x0074 (enables mic path, matches real hw dump)
-                // Without Coeff 0x46 the mic input path stays disabled
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x06);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0x6104);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xD489);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x46);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0x0074);
-                usleep(350000);
-                break;
-            case 0x10ec0256:
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xD689);
-                usleep(350000);
-                break;
-            case 0x10ec0289:
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xD689);
-                usleep(350000);
-                break;
-            case 0x10ec0295:
-                AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-                AlcVerbCommand(0x20, AC_VERB_SET_COEF_INDEX,         0x45);
-                AlcVerbCommand(0x20, AC_VERB_SET_PROC_COEF,          0xD689);
-                usleep(350000);
-                break;
-            default:
-                break;
-        }
+    if (sleeping)
+        return;
+    uint32_t sense = pinSense();
+    if (sense == (uint32_t)-1) {
+        scheduleCheck(0.5);
+        return;
     }
-        
-    return 0; // Success
+    bool now = (sense & 0x80000000) != 0;
+
+    if (woke) { // the codec was reset
+        woke = false;
+        alcInit();
+        if (now && previous != kNone) { // restore the earlier choice without asking
+            previous == kHeadset ? headset() : headphones();
+            plugged = true;
+            return;
+        }
+        if (now)
+            plugged = false; // ask again
+    }
+
+    if (now && !plugged) {
+        if (!userLoggedIn()) {
+            scheduleCheck(1);
+            return;
+        }
+        showDialog();
+    } else if (!now && plugged) {
+        closeDialog();
+        unplugged();
+    }
+    plugged = now;
 }
 
 //
@@ -372,7 +330,7 @@ static void listen(AudioObjectID object, AudioObjectPropertySelector selector, A
     AudioObjectRemovePropertyListener(object, &address, jackChanged, NULL);
     if (AudioObjectHasProperty(object, &address) &&
         AudioObjectAddPropertyListener(object, &address, jackChanged, NULL) != noErr)
-        fprintf(stderr, "Could not watch audio object %u.\n", object);
+        NSLog(@"Could not watch audio object %u.", object);
 }
 
 static void watchDevices(void)
@@ -389,244 +347,41 @@ static void watchDevices(void)
     }
 }
 
+// Called on CoreAudio's thread: hand over to the main queue
 static OSStatus jackChanged(AudioObjectID object, UInt32 count, const AudioObjectPropertyAddress *addresses, void *data)
 {
-    if (object == kAudioObjectSystemObject) // device list changed, e.g. built-in audio appeared after boot
-        watchDevices();
-    dispatch_semaphore_signal(jackEvent);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (object == kAudioObjectSystemObject) // device list changed, e.g. built-in audio appeared after boot
+            watchDevices();
+        scheduleCheck(0.5); // let the pin sense settle
+    });
     return noErr;
 }
 
 //
-// Pop-up menu
+// Sleep/wake
 //
 
-uint32_t CFPopUpMenu(void)
+static void powerChanged(void *refCon, io_service_t service, natural_t messageType, void *messageArgument)
 {
-    CFOptionFlags responsecode;
-    responsecode = 0;
-    fprintf(stderr, "Response code before value: %lu.\n", responsecode);
-    while(true)
-    {
-        //wait until user logged in
-        stat("/dev/console", &consoleinfo);
-        if (!consoleinfo.st_uid)
-        {
-            sleep(1);
-            continue;
-        }
-        else if ((GetJackStatus() & 0x80000000) != 0x80000000){
-            fprintf(stderr, " CFPopUpMenu unplugged!\n");
-            if (!isSleeping) {
-                return unplugged();
-            }
-        }
-            
-        //get current locale settings
-        //NSString *locale = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleLocale"];
-        //load localized strings
-        if (restorePreviousState) {
-            usleep(20000);
-            restorePreviousState = false;
-            switch (previousState) {
-                case 0:
-                    return unplugged();
-                    break;
-                case 1:
-                    return headphones();
-                    break;
-                case 2:
-                    return headset();
-                    break;
-                default:
-                    break;
-            }
-        }
-        NSMutableDictionary* Merged = dlgText.mutableCopy;
-        //display dialog
-        CFUserNotificationDisplayAlert(
-                0, // CFTimeInterval timeout
-                kCFUserNotificationNoteAlertLevel, // CFOptionFlags flags
-                iconUrl, // CFURLRef iconURL (file location URL)
-                NULL, // CFURLRef soundURL (unused)
-                NULL, // CFURLRef localizationURL
-                GET_CFSTR_FROM_DICT(Merged, @"dialogTitle"), //CFStringRef alertHeader
-                GET_CFSTR_FROM_DICT(Merged, @"dialogMsg"), //CFStringRef alertMessage
-                GET_CFSTR_FROM_DICT(Merged, @"btnHeadphone"), //CFStringRef defaultButtonTitle
-                GET_CFSTR_FROM_DICT(Merged, @"btnMicin"), //CFStringRef alternateButtonTitle
-                //GET_CFSTR_FROM_DICT(Merged, @"btnCancel"), //CFStringRef alternateButtonTitle
-                GET_CFSTR_FROM_DICT(Merged, @"btnHeadset"), //CFStringRef otherButtonTitle
-                &responsecode // CFOptionFlags *responseFlags
-        );
-        break;
-    }
-    
-    if ((GetJackStatus() & 0x80000000) != 0x80000000) {
-        fprintf(stderr, "CFPopUpMenu unplugged!\n");
-        if (!isSleeping) {
-            return unplugged();
-        }
-    }
-        
-    
-    /* Responses are of this format:
-     kCFUserNotificationDefaultResponse     = 0,
-     kCFUserNotificationAlternateResponse   = 1,
-     kCFUserNotificationOtherResponse       = 2,
-     kCFUserNotificationCancelResponse      = 3
-     */
-
-    fprintf(stderr, "Response code after: %lu.\n", responsecode);
-    responsecode = (responsecode << 40) >> 40;
-    fprintf(stderr, "Response code fixed: %lu.\n", responsecode);
-
-    switch (responsecode)
-    {
-        case kCFUserNotificationDefaultResponse:
-            fprintf(stderr, "Headphones selected.\n");
-            return headphones();
-            break;
-        case kCFUserNotificationOtherResponse:
-            fprintf(stderr, "Headset selected.\n");
-            return headset();
-            break;
-        default:
-            fprintf(stderr, "Cancelled.\n");
-        //    return unplugged(); // This was originally meant to reset the jack state to "unplugged," but "maintaining current state" is more intuitive
-            return 0; // Maintain current state
-            break;
-    }
-    
-    return 0;
-}
-
-//
-// Respect OS signals
-//
-
-void sigHandler(int signo)
-{
-    fprintf(stderr, "\nsigHandler: Received signal %d\n", signo); // Technically this print is not async-safe, but so far haven't run into any issues
-    switch (signo)
-    {
-        // Need to be sure object gets released correctly on any kind of quit
-        // notification, otherwise the program's left still running!
-        case SIGINT: // CTRL + c or Break key
-        case SIGTERM: // Shutdown/Restart
-        case SIGHUP: // "Hang up" (legacy)
-        case SIGKILL: // Kill
-        case SIGTSTP: // Close terminal from x button
-            run = false;
-            dispatch_semaphore_signal(jackEvent); // wake the main loop so it can exit
-            break; // SIGTERM, SIGINT mean we must quit, so do it gracefully
-        default:
-            break;
-    }
-}
-
-//Codec fixup, invoked when boot/wake
-void alcInit(void)
-{
-    fprintf(stderr, "Init codec.\n");
-    switch (codecID)
-    {
-        case 0x10ec0236:
-            AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-            AlcVerbCommand(0x21, AC_VERB_SET_UNSOLICITED_ENABLE, 0x83);
-            break;
-        case 0x10ec0255:
-            AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-            AlcVerbCommand(0x21, AC_VERB_SET_UNSOLICITED_ENABLE, 0x83);
-            break;
-        case 0x10ec0256:
-            AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-            AlcVerbCommand(0x21, AC_VERB_SET_UNSOLICITED_ENABLE, 0x83);
-            break;
-        case 0x10ec0289:
-            AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-            AlcVerbCommand(0x21, AC_VERB_SET_UNSOLICITED_ENABLE, 0x83);
-            break;
-        case 0x10ec0295:
-            AlcVerbCommand(0x19, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x24);
-            AlcVerbCommand(0x21, AC_VERB_SET_UNSOLICITED_ENABLE, 0x83);
-            break;
-        default:
-            break;
-    }
-}
-
-// Sleep/Wake event callback function, calls the fixup function
-void SleepWakeCallBack( void * refCon, io_service_t service, natural_t messageType, void * messageArgument )
-{
-    switch ( messageType )
+    switch (messageType)
     {
         case kIOMessageCanSystemSleep:
-            IOAllowPowerChange( root_port, (long)messageArgument );
+            IOAllowPowerChange(rootPort, (long)messageArgument);
             break;
         case kIOMessageSystemWillSleep:
-            isSleeping = true;
-            IOAllowPowerChange( root_port, (long)messageArgument );
-            break;
-        case kIOMessageSystemWillPowerOn:
+            sleeping = true;
+            closeDialog();
+            IOAllowPowerChange(rootPort, (long)messageArgument);
             break;
         case kIOMessageSystemHasPoweredOn:
-            //usleep(35000);
-            if (isSleeping)
-            {
-                while(run)
-                {
-                    if (GetJackStatus() != -1){
-                        break;
-                    }
-                    usleep(10000);
-                }
-                printf( "Re-init codec...\n" );
-                alcInit();
-                if ((GetJackStatus() & 0x80000000) == 0x80000000) {
-                    usleep(10000);
-                }
-                
-                woke = true;
-                isSleeping = false;
-                dispatch_semaphore_signal(jackEvent);
-            }
-            
+            sleeping = false;
+            woke = true;
+            scheduleCheck(0.5);
             break;
         default:
             break;
     }
-}
-
-// start cfrunloop that listen to wakeup event
-void watcher(void)
-{
-    IONotificationPortRef  notifyPortRef;
-    void*                  refCon = NULL;
-    root_port = IORegisterForSystemPower( refCon, &notifyPortRef, SleepWakeCallBack, &notifierObject );
-    if ( root_port == 0 )
-    {
-        printf("IORegisterForSystemPower failed\n");
-        exit(1);
-    }
-    else
-    {
-        CFRunLoopAddSource( CFRunLoopGetCurrent(),
-            IONotificationPortGetRunLoopSource(notifyPortRef), kCFRunLoopCommonModes );
-            printf("Starting wakeup watcher\n");
-            CFRunLoopRun();
-    }
-}
-
-
-//Get onboard audio device info, adapted from DPCIManager
-void getAudioID(void)
-{
-    (void)(codecID = 0);
-    
-    codecID   = AlcVerbCommand(0x00, AC_VERB_PARAMETERS, AC_PAR_VENDOR_ID);
-    
-    fprintf(stderr, "CodecID: 0x%lx\n", codecID);
-    
 }
 
 //
@@ -635,118 +390,59 @@ void getAudioID(void)
 
 int main(void)
 {
-    fprintf(stderr, "Starting jack watcher.\n");
-    //Allow only one instance
-    if (sem_open("ComboJack_Watcher", O_CREAT, 600, 1) == SEM_FAILED)
-    {
-        fprintf(stderr, "Another instance is already running!\n");
-        return 1;
-    }
-    jackEvent = dispatch_semaphore_create(0); // before the handlers that signal it
-
-    // Set up error handler
-    signal(SIGHUP, sigHandler);
-    signal(SIGTERM, sigHandler);
-    signal(SIGINT, sigHandler);
-    signal(SIGKILL, sigHandler);
-    signal(SIGTSTP, sigHandler);
-    
-    // Local variables
-    kern_return_t ServiceConnectionStatus;
-    //int nid, verb, param;
-    uint32_t jackstat;
-    //struct hda_verb_ioctl val;
-
-    // Establish user-kernel connection
-    ServiceConnectionStatus = OpenServiceConnection();
-    if (ServiceConnectionStatus != kIOReturnSuccess)
-    {
-        while ((ServiceConnectionStatus != kIOReturnSuccess) && run)
-        {
-            fprintf(stderr, "Error establshing IOService connection. Retrying in 1 second...\n");
-            sleep (1);
-            ServiceConnectionStatus = OpenServiceConnection();
+    @autoreleasepool {
+        NSLog(@"Starting jack watcher.");
+        // Allow only one instance; the lock goes away with the process
+        if (open("/var/run/ComboJack.lock", O_CREAT | O_EXLOCK | O_NONBLOCK, 0644) < 0 && errno == EWOULDBLOCK) {
+            NSLog(@"Another instance is already running.");
+            return 0;
         }
-    }
 
-    // Get audio device info, exit if no compatible device found
-    getAudioID();
-
-    //alc256 init
-    alcInit();
-    //start a new thread that waits for wakeup event
-    pthread_t watcher_id;
-    if (pthread_create(&watcher_id,NULL,(void*)watcher,NULL))
-    {
-        fprintf(stderr, "create pthread error!\n");
-        return 1;
-    }
-    
-    //load ui resources
-    iconUrl = CFURLCreateWithString(NULL, CFSTR("file:///usr/local/share/ComboJack/Headphone.icns"), NULL);
-    if (!CFURLResourceIsReachable(iconUrl, NULL))
-        iconUrl = NULL;
-
-    dlgText = [[NSDictionary alloc] initWithObjectsAndKeys:
-        @"Combo Jack Notification", @"dialogTitle",
-        @"What did you just plug in? (Press ESC to cancel)", @"dialogMsg",
-        @"Headphones", @"btnHeadphone",
-        @"Headset", @"btnHeadset",
-        @"Cancel", @"btnCancel",
-        nil];
-    
-    listen(kAudioObjectSystemObject, kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal);
-    watchDevices();
-
-    bool plugged = false;
-    dispatch_semaphore_signal(jackEvent); // check the state at launch
-
-    while(run)
-    {
-        dispatch_semaphore_wait(jackEvent, DISPATCH_TIME_FOREVER);
-        usleep(500000); // let the pin sense settle
-        while (!dispatch_semaphore_wait(jackEvent, DISPATCH_TIME_NOW)) {} // one plug raises several events
-        if (!run || isSleeping)
-            continue;
-
-        jackstat = GetJackStatus();
-        if (jackstat == -1) // 0xFFFFFFFF means jack not ready yet
-        {
-            fprintf(stderr, "Jack not ready. Checking again in 1 second...\n");
+        while (OpenServiceConnection() != kIOReturnSuccess) {
+            NSLog(@"Retrying the IOService connection in 1 second...");
             sleep(1);
-            dispatch_semaphore_signal(jackEvent);
-            continue;
-        }
-        bool now = (jackstat & 0x80000000) != 0;
-
-        if (woke) // the codec was reset: restore the earlier choice, or ask if there was none
-        {
-            woke = false;
-            restorePreviousState = now && previousState != 0;
-            if (now)
-                plugged = false;
         }
 
-        if (now && !plugged)
-        {
-            fprintf(stderr, "Jack sense detected! Displaying menu...\n");
-            if (CFPopUpMenu() != 0)
-                break;
+        codecID = AlcVerbCommand(0x00, AC_VERB_PARAMETERS, AC_PAR_VENDOR_ID);
+        NSLog(@"CodecID: 0x%lx", codecID);
+        if (codecID == (uint32_t)-1)
+            return 1; // not ready: launchd starts us again
+        if (!supported(codecID)) {
+            NSLog(@"Unsupported codec, exiting.");
+            return 0;
         }
-        else if (!now && plugged)
-            unplugged();
-        plugged = now;
+        alcInit();
+
+        checkTimer = CFRunLoopTimerCreateWithHandler(NULL, DBL_MAX, DBL_MAX, 0, 0, ^(CFRunLoopTimerRef t) { checkJack(); });
+        CFRunLoopAddTimer(CFRunLoopGetMain(), checkTimer, kCFRunLoopCommonModes);
+
+        IONotificationPortRef powerPort;
+        io_object_t notifier;
+        rootPort = IORegisterForSystemPower(NULL, &powerPort, powerChanged, &notifier);
+        if (!rootPort) {
+            NSLog(@"IORegisterForSystemPower failed");
+            return 1;
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(powerPort), kCFRunLoopCommonModes);
+
+        static dispatch_source_t signals[3];
+        const int quit[] = { SIGTERM, SIGINT, SIGHUP };
+        for (int i = 0; i < 3; i++) {
+            signal(quit[i], SIG_IGN);
+            signals[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, quit[i], 0, dispatch_get_main_queue());
+            dispatch_source_set_event_handler(signals[i], ^{
+                closeDialog();
+                CFRunLoopStop(CFRunLoopGetMain());
+            });
+            dispatch_resume(signals[i]);
+        }
+
+        listen(kAudioObjectSystemObject, kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal);
+        watchDevices();
+        scheduleCheck(0); // check the state at launch
+
+        CFRunLoopRun();
+        NSLog(@"Exiting.");
     }
-
-    sem_unlink("ComboJack_Watcher");
-    // All done here, clean up and exit safely
-    CloseServiceConnection();
-    /*
-    IODeregisterForSystemPower(&notifier);
-    IOServiceClose(rootPort);
-    IONotificationPortDestroy(notificationPort);
-    */
-    fprintf(stderr, "Exiting safely!\n");
-    
     return 0;
 }
